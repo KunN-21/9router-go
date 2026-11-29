@@ -332,6 +332,7 @@ func sanitizeProviderConnection(c *models.ProviderConnection) map[string]any {
 		// badges (⏱), quota/rate-limit panels, model assignment. Secret
 		// keys (apiKey/accessToken/refreshToken/authToken/...) stay dropped.
 		"backoffLevel", "rateLimitedUntil", "rateLimit", "rateLimitsByModel",
+		"ignoreRateLimit",
 		"freebuffModel", "assignedModel", "freebucks", "allowPrivateNetworking",
 	} {
 		if v, ok := data[f]; ok && v != nil {
@@ -415,16 +416,19 @@ func sanitizeProviderConnection(c *models.ProviderConnection) map[string]any {
 // add-key modal sends, mirroring upstream POST /api/providers: priority,
 // providerSpecificData, testStatus and proxyPoolId.
 type createConnectionRequest struct {
-	ID                   string         `json:"id"`
-	Provider             string         `json:"provider"`
-	AuthType             string         `json:"authType"`
-	Name                 string         `json:"name"`
-	DisplayName          string         `json:"displayName"`
-	APIKey               string         `json:"apiKey"`
-	TestStatus           string         `json:"testStatus"`
-	ProxyPoolID          string         `json:"proxyPoolId"`
-	Priority             *int           `json:"priority"`
-	DefaultModel         string         `json:"defaultModel"`
+	ID           string `json:"id"`
+	Provider     string `json:"provider"`
+	AuthType     string `json:"authType"`
+	Name         string `json:"name"`
+	DisplayName  string `json:"displayName"`
+	APIKey       string `json:"apiKey"`
+	TestStatus   string `json:"testStatus"`
+	ProxyPoolID  string `json:"proxyPoolId"`
+	Priority     *int   `json:"priority"`
+	DefaultModel string `json:"defaultModel"`
+	// IgnoreRateLimit carries the operator's bypass flag straight into the
+	// data blob, mirroring what PUT /api/connections/{id} accepts.
+	IgnoreRateLimit      bool           `json:"ignoreRateLimit"`
 	ProviderSpecificData map[string]any `json:"providerSpecificData"`
 	Data                 any            `json:"data"`
 	// AllowOverwrite (or its legacy `overwrite` spelling) states that a
@@ -531,6 +535,9 @@ func (h *DashboardHandler) HandleCreateConnection(w http.ResponseWriter, r *http
 	}
 	if req.AllowPrivateNetworking {
 		dataMap["allowPrivateNetworking"] = true
+	}
+	if req.IgnoreRateLimit {
+		dataMap["ignoreRateLimit"] = true
 	}
 
 	// Upstream POST /api/providers rebuilds providerSpecificData from the node
@@ -750,6 +757,12 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 	_, hasAssignedModel := rawBody["assignedModel"]
 	_, hasProxyPool := rawBody["proxyPoolId"]
 	_, hasAllowPrivate := rawBody["allowPrivateNetworking"]
+	hasIgnoreRateLimit := false
+	var ignoreRateLimitVal bool
+	if v, ok := rawBody["ignoreRateLimit"].(bool); ok {
+		hasIgnoreRateLimit = true
+		ignoreRateLimitVal = v
+	}
 	hasMediaEnabled := false
 	var mediaEnabledVal bool
 	if v, ok := rawBody["mediaEnabled"].(bool); ok {
@@ -813,7 +826,7 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 	}
 
 	// Fast path: if only updating active status
-	if hasIsActive && !hasName && !hasPriority && !hasData && !hasPSD && !hasAssignedModel && !hasProxyPool && !hasAPIKey && !hasAllowPrivate && !hasMediaEnabled && !hasIsMediaActive && !hasDisabledKinds {
+	if hasIsActive && !hasName && !hasPriority && !hasData && !hasPSD && !hasAssignedModel && !hasProxyPool && !hasAPIKey && !hasAllowPrivate && !hasMediaEnabled && !hasIsMediaActive && !hasDisabledKinds && !hasIgnoreRateLimit {
 		if err := h.Repo.SetConnectionStatus(id, a); err != nil {
 			handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -845,7 +858,7 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 	}
 
 	dataStr := existing.Data
-	if hasData || hasPSD || hasAssignedModel || hasProxyPool || hasAPIKey || hasAllowPrivate || hasMediaEnabled || hasIsMediaActive || hasDisabledKinds {
+	if hasData || hasPSD || hasAssignedModel || hasProxyPool || hasAPIKey || hasAllowPrivate || hasMediaEnabled || hasIsMediaActive || hasDisabledKinds || hasIgnoreRateLimit {
 		dataMap := make(map[string]any)
 		if existing.Data != "" {
 			_ = json.Unmarshal([]byte(existing.Data), &dataMap)
@@ -924,6 +937,16 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 				dataMap["allowPrivateNetworking"] = true
 			} else {
 				delete(dataMap, "allowPrivateNetworking")
+			}
+		}
+
+		if hasIgnoreRateLimit {
+			// Same shape as allowPrivateNetworking: false removes the field so
+			// a cleared toggle does not leave a stale false in the blob.
+			if ignoreRateLimitVal {
+				dataMap["ignoreRateLimit"] = true
+			} else {
+				delete(dataMap, "ignoreRateLimit")
 			}
 		}
 
@@ -1154,6 +1177,88 @@ func (h *DashboardHandler) HandleGetConnectionModels(w http.ResponseWriter, r *h
 	liveModelsCatalog.serve(w, r, id, func(cw http.ResponseWriter, cr *http.Request) {
 		h.writeConnectionModels(cw, cr, id)
 	})
+}
+
+// withModelCapabilities enriches a provider's live catalogue with the
+// capability block the pickers render. The live feeds answer with their own
+// field names — `isVL` vs `vision`, `contextLength` vs `context_length` — and a
+// client that reads only one spelling shows a model with no icons and no
+// limits. One normalisation here keeps every live branch (claude, anthropic,
+// zed, cline/clinepass, commandcode, the ModelsListURL aggregators, github,
+// codebuddy and qoder) agreeing with GET /api/models/caps, which resolves the
+// same tables server-side.
+//
+// Existing non-nil values are never overwritten: a feed that states its own
+// window or its own reasoning flag is the provider's number, not a guess.
+func withModelCapabilities(provider string, models any) []map[string]any {
+	items := modelItemsAsMaps(models)
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		id := modelItemID(item)
+		if id == "" {
+			continue
+		}
+		caps := providers.GetCapabilitiesForModel(provider, id)
+		levels := providers.GetThinkingLevels(provider, id)
+		setMissing(item, "contextLength", caps.ContextWindow)
+		setMissing(item, "isVL", caps.Vision)
+		setMissing(item, "isReasoning", caps.Reasoning)
+		if len(levels) > 0 {
+			setMissing(item, "thinking_levels", levels)
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// modelItemsAsMaps converts whatever shape a branch holds its catalogue in into
+// the map form the enrichment writes into. Typed structs (ZedModel, CopilotModel,
+// clineModelItem) go through their JSON tags; `[]any` and `[]map[...]any` are
+// already there.
+func modelItemsAsMaps(models any) []map[string]any {
+	switch typed := models.(type) {
+	case nil:
+		return nil
+	case []map[string]any:
+		return typed
+	case []any:
+		out := make([]map[string]any, 0, len(typed))
+		for _, entry := range typed {
+			if m, ok := entry.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	raw, err := json.Marshal(models)
+	if err != nil {
+		return nil
+	}
+	var out []map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// modelItemID reads a catalogue entry's id under the three spellings the live
+// feeds use.
+func modelItemID(item map[string]any) string {
+	for _, key := range [...]string{"id", "slug", "model"} {
+		if s, ok := item[key].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// setMissing writes value under key only when the key is absent or nil, so an
+// upstream-stated field survives the enrichment.
+func setMissing(item map[string]any, key string, value any) {
+	if current, ok := item[key]; ok && current != nil {
+		return
+	}
+	item[key] = value
 }
 
 // writeConnectionModels is HandleGetConnectionModels with the connection id
@@ -1405,7 +1510,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 			"provider":     conn.Provider,
 			"connectionId": conn.ID,
-			"models":       models,
+			"models":       withModelCapabilities(conn.Provider, models),
 		})
 		return
 	}
@@ -1429,7 +1534,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 			"provider":     conn.Provider,
 			"connectionId": conn.ID,
-			"models":       copilotModels,
+			"models":       withModelCapabilities(conn.Provider, copilotModels),
 		})
 		return
 	}
@@ -1452,7 +1557,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 			"provider":     conn.Provider,
 			"connectionId": conn.ID,
-			"models":       items,
+			"models":       withModelCapabilities(conn.Provider, items),
 			"warning":      "CodeBuddy exposes no /models endpoint — using the built-in catalogue.",
 		})
 		return
@@ -1469,7 +1574,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		payload := map[string]any{
 			"provider":     conn.Provider,
 			"connectionId": conn.ID,
-			"models":       items,
+			"models":       withModelCapabilities(conn.Provider, items),
 		}
 		if warning != "" {
 			payload["warning"] = warning
@@ -1492,7 +1597,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 			"provider":     conn.Provider,
 			"connectionId": conn.ID,
-			"models":       qoderModels,
+			"models":       withModelCapabilities(conn.Provider, qoderModels),
 		})
 		return
 	}
@@ -1509,7 +1614,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 			"provider":     conn.Provider,
 			"connectionId": conn.ID,
-			"models":       zedModels,
+			"models":       withModelCapabilities(conn.Provider, zedModels),
 		})
 		return
 	}
@@ -1559,7 +1664,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 			"provider":     conn.Provider,
 			"connectionId": conn.ID,
-			"models":       items,
+			"models":       withModelCapabilities(conn.Provider, items),
 		})
 		return
 	}
@@ -1613,13 +1718,13 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 			} `json:"data"`
 		}
 		_ = json.Unmarshal(body, &listResp)
-		models := make([]map[string]string, 0, len(listResp.Data))
+		items := make([]map[string]any, 0, len(listResp.Data))
 		for _, m := range listResp.Data {
 			name := m.DisplayName
 			if name == "" {
 				name = m.ID
 			}
-			models = append(models, map[string]string{
+			items = append(items, map[string]any{
 				"id":   m.ID,
 				"name": name,
 			})
@@ -1627,7 +1732,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 			"provider":     conn.Provider,
 			"connectionId": conn.ID,
-			"models":       models,
+			"models":       withModelCapabilities(conn.Provider, items),
 		})
 		return
 	}
@@ -1663,13 +1768,13 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 			} `json:"data"`
 		}
 		_ = json.Unmarshal(body, &listResp)
-		models := make([]map[string]string, 0, len(listResp.Data))
+		items := make([]map[string]any, 0, len(listResp.Data))
 		for _, m := range listResp.Data {
 			name := m.DisplayName
 			if name == "" {
 				name = m.ID
 			}
-			models = append(models, map[string]string{
+			items = append(items, map[string]any{
 				"id":   m.ID,
 				"name": name,
 			})
@@ -1677,7 +1782,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
 			"provider":     conn.Provider,
 			"connectionId": conn.ID,
-			"models":       models,
+			"models":       withModelCapabilities(conn.Provider, items),
 		})
 		return
 	}

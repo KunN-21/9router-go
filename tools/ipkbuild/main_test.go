@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -171,7 +172,7 @@ func TestOneBinaryManyArchNames(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", arch, err)
 		}
-		members, err := parseAr(blob)
+		members, err := parseIpk(blob)
 		if err != nil {
 			t.Fatalf("parse %s: %v", arch, err)
 		}
@@ -192,9 +193,9 @@ func TestOneBinaryManyArchNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read x86_64 package: %v", err)
 	}
-	members, err := parseAr(blob)
+	members, err := parseIpk(blob)
 	if err != nil {
-		t.Fatalf("parse ar: %v", err)
+		t.Fatalf("parse ipk: %v", err)
 	}
 	bin := untarGz(t, members[2]["data.tar.gz"])["usr/libexec/9router-go/9router-go"]
 	if !bytes.Equal(bin, fakeBinary) {
@@ -210,12 +211,19 @@ func TestIpkArchiveLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ipk: %v", err)
 	}
-	members, err := parseAr(blob)
+	// The container is the whole point of this test: opkg 2022-02-24, which
+	// ships in both 18.06.9 and 23.05.5, rejects an `ar` archive with
+	// "Malformed package file" and reads a gzip'd tar. Official OpenWrt
+	// packages are the tarball, so a regression here breaks every install.
+	if !bytes.HasPrefix(blob, []byte{0x1f, 0x8b}) {
+		t.Fatalf("ipk is not gzip-compressed (opkg rejects ar): first bytes % x", blob[:2])
+	}
+	members, err := parseIpk(blob)
 	if err != nil {
-		t.Fatalf("parse ar: %v", err)
+		t.Fatalf("parse ipk: %v", err)
 	}
 	if len(members) != 3 {
-		t.Fatalf("expected 3 ar members, got %d", len(members))
+		t.Fatalf("expected 3 ipk members, got %d", len(members))
 	}
 	if got := string(members[0]["debian-binary"]); got != "2.0\n" {
 		t.Errorf("debian-binary = %q, want %q", got, "2.0\n")
@@ -228,10 +236,20 @@ func TestIpkArchiveLayout(t *testing.T) {
 		}
 	}
 	ctl := string(control["control"])
-	for _, field := range []string{"Package: 9router-go", "Version: 1.9.14", "Architecture: aarch64_generic", "Depends: "} {
+	for _, field := range []string{"Package: 9router-go", "Version: 1.9.14", "Architecture: aarch64_generic", "Installed-Size: "} {
 		if !strings.Contains(ctl, field) {
 			t.Errorf("control lacks %q", field)
 		}
+	}
+	// The trust store has two names across the supported releases and 18.06's
+	// opkg cannot express "either", so a hard dependency would make the package
+	// uninstallable on one of them. postinst warns instead.
+	if strings.Contains(ctl, "Depends: ca-") {
+		t.Errorf("control depends on a trust-store name that only exists on some releases: %q", ctl)
+	}
+	postinst := string(control["postinst"])
+	if !strings.Contains(postinst, "no CA bundle found") {
+		t.Error("postinst does not warn when no CA bundle is present")
 	}
 	if strings.Contains(ctl, "TODO") || strings.Contains(ctl, "example.com") {
 		t.Errorf("control contains a placeholder:\n%s", ctl)
@@ -274,6 +292,79 @@ func TestIpkArchiveLayout(t *testing.T) {
 	}
 }
 
+// TestSysupgradeKeepsDatabase pins the difference between a firmware flash
+// that keeps the operator's gateway and one that wipes it.
+//
+// OpenWrt's sysupgrade preserves only what /etc/sysupgrade.conf and
+// /lib/upgrade/keep.d/* name, plus changed conffiles. The default keep set is
+// base-files-essential (a handful of /etc files) and a commented-out
+// /etc/sysupgrade.conf, so nothing this package owns is preserved unless the
+// package ships a keep.d drop-in. Before this test existed the package shipped
+// none, and the database was discarded on every flash while the documentation
+// promised otherwise.
+func TestSysupgradeKeepsDatabase(t *testing.T) {
+	dist := buildOnce(t)
+	blob, err := os.ReadFile(filepath.Join(dist, "x86_64", "9router-go_1.9.14_x86_64.ipk"))
+	if err != nil {
+		t.Fatalf("read ipk: %v", err)
+	}
+	members, err := parseIpk(blob)
+	if err != nil {
+		t.Fatalf("parse ipk: %v", err)
+	}
+	data := untarGz(t, members[2]["data.tar.gz"])
+	raw, ok := data["lib/upgrade/keep.d/9router-go"]
+	if !ok {
+		t.Fatalf("package ships no /lib/upgrade/keep.d/9router-go; sysupgrade would discard the database")
+	}
+	// Comments and blank lines are stripped by sysupgrade's own reader
+	// (`sed -ne '/^[[:space:]]*$/d; /^#/d; p'`), so only the paths are compared.
+	var kept []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	for _, want := range []string{"/etc/9router-go", "/opt/9router/db", "/opt/9router/uploads"} {
+		found := false
+		for _, got := range kept {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("keep.d does not name %s; paths are %v", want, kept)
+		}
+	}
+	// The binary copy must NOT be in the keep list: it is ~52 MB, sysupgrade
+	// stages its backup in /tmp (RAM), and postinst rewrites the copy anyway.
+	// Listing it turns a firmware flash on a 128 MB router into an OOM event.
+	for _, got := range kept {
+		if strings.Contains(got, "/bin") {
+			t.Errorf("keep.d must not name binaries (%s): the backup is staged in RAM", got)
+		}
+	}
+	// A non-default data_dir cannot be covered by a static file, so postinst
+	// has to add it to /etc/sysupgrade.conf. Without this the operator who moved
+	// the database to a USB mount silently loses it on the next flash.
+	postinst := string(untarGz(t, members[1]["control.tar.gz"])["postinst"])
+	if !strings.Contains(postinst, "/etc/sysupgrade.conf") {
+		t.Error("postinst never records a custom data_dir in /etc/sysupgrade.conf")
+	}
+	// /etc/config/9router-go must be a conffile. That stanza is what stops opkg
+	// from overwriting the operator's settings on upgrade, and it is the same
+	// mechanism that keeps them across a flash — so its absence is a silent
+	// reset of port, data_dir and password on the next `opkg upgrade`, with no
+	// error anywhere. Pinned here because nothing else reads that file.
+	conffiles := string(untarGz(t, members[1]["control.tar.gz"])["conffiles"])
+	if !strings.Contains(conffiles, "/etc/config/9router-go") {
+		t.Errorf("conffiles does not list /etc/config/9router-go; an upgrade would overwrite the operator's settings (got %q)", conffiles)
+	}
+}
+
 func TestLuciPackageIsArchAllWithLuaTree(t *testing.T) {
 	dist := buildOnce(t)
 	path := filepath.Join(dist, "x86_64", "luci-app-9router-go_1.9.14_all.ipk")
@@ -281,9 +372,9 @@ func TestLuciPackageIsArchAllWithLuaTree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ipk: %v", err)
 	}
-	members, err := parseAr(blob)
+	members, err := parseIpk(blob)
 	if err != nil {
-		t.Fatalf("parse ar: %v", err)
+		t.Fatalf("parse ipk: %v", err)
 	}
 	ctl := string(untarGz(t, members[1]["control.tar.gz"])["control"])
 	if !strings.Contains(ctl, "Architecture: all") {
@@ -376,9 +467,9 @@ func TestNoCarriageReturnsInScripts(t *testing.T) {
 
 	checked := 0
 	for _, blob := range [][]byte{blob, luciBlob} {
-		members, err := parseAr(blob)
+		members, err := parseIpk(blob)
 		if err != nil {
-			t.Fatalf("parse ar: %v", err)
+			t.Fatalf("parse ipk: %v", err)
 		}
 		for _, m := range members {
 			for name, body := range m {
@@ -403,41 +494,98 @@ func TestNoCarriageReturnsInScripts(t *testing.T) {
 	}
 }
 
+// TestBackupCoversUploads pins the part of the backup contract an operator only
+// notices after a restore onto a new router: the database is not the only state.
+// The test extracts the shipped script and greps it, because the behaviour
+// itself needs a target file system; the assertion here is that the script
+// still archives data_dir/uploads and restores it beside the database.
+func TestBackupCoversUploads(t *testing.T) {
+	dist := buildOnce(t)
+	blob, err := os.ReadFile(filepath.Join(dist, "x86_64", "9router-go_1.9.14_x86_64.ipk"))
+	if err != nil {
+		t.Fatalf("read ipk: %v", err)
+	}
+	members, err := parseIpk(blob)
+	if err != nil {
+		t.Fatalf("parse ipk: %v", err)
+	}
+	script, ok := untarGz(t, members[2]["data.tar.gz"])["usr/bin/9router-go-backup"]
+	if !ok {
+		t.Fatal("backup helper missing from the package")
+	}
+	for _, want := range []string{
+		`uploads="$data_dir/uploads"`,
+		`arch="$out.uploads.tar"`,
+		`tar -C "$data_dir" -cf "$arch" uploads`,
+		`arch="$in.uploads.tar"`,
+		`tar -C "$data_dir" -xf "$arch"`,
+	} {
+		if !bytes.Contains(script, []byte(want)) {
+			t.Errorf("backup helper no longer carries %q", want)
+		}
+	}
+}
+
+// TestPrermKeepsUserData pins the safe half of the uninstall: the program's own
+// artifacts are removed, the operator's database and uploads are not. Deleting
+// the database on removal would destroy every provider connection and API key,
+// and a mistaken `opkg remove` would be unrecoverable on a device with no other
+// copy.
+func TestPrermKeepsUserData(t *testing.T) {
+	dist := buildOnce(t)
+	blob, err := os.ReadFile(filepath.Join(dist, "x86_64", "9router-go_1.9.14_x86_64.ipk"))
+	if err != nil {
+		t.Fatalf("read ipk: %v", err)
+	}
+	members, err := parseIpk(blob)
+	if err != nil {
+		t.Fatalf("parse ipk: %v", err)
+	}
+	script, ok := untarGz(t, members[1]["control.tar.gz"])["prerm"]
+	if !ok {
+		t.Fatal("prerm missing from the control archive")
+	}
+	if !bytes.Contains(script, []byte(`rm -f "$data_dir/bin/9router-go"`)) {
+		t.Error("prerm no longer removes the runtime binary copy")
+	}
+	for _, forbidden := range []string{
+		`rm -rf "$data_dir"`,
+		`rm -f "$data_dir/db/data.sqlite"`,
+		`rm -rf "$data_dir/db"`,
+		`rm -rf "$data_dir/uploads"`,
+	} {
+		if bytes.Contains(script, []byte(forbidden)) {
+			t.Errorf("prerm must not destroy user state, found %q", forbidden)
+		}
+	}
+}
+
 // ---------------------------------------------------------------- helpers
 
-// parseAr decodes the archive writeAr produces. Reading it back with an
-// independent parser is the point: a member name that overflows its 16-byte
-// field or a wrong size in the header would otherwise only surface inside opkg.
-func parseAr(blob []byte) ([]map[string][]byte, error) {
-	const magic = "!<arch>\n"
-	if !bytes.HasPrefix(blob, []byte(magic)) {
-		return nil, io.ErrUnexpectedEOF
+// parseIpk decodes the container writeIpk produces. Reading it back with an
+// independent parser is the point: a wrong member name, a wrong size in the tar
+// header, or a silent return to the ar container would otherwise only surface
+// inside opkg, as "Malformed package file" with no further detail.
+func parseIpk(blob []byte) ([]map[string][]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(blob))
+	if err != nil {
+		return nil, fmt.Errorf("ipk is not a gzip stream: %w", err)
 	}
-	rest := blob[len(magic):]
+	tr := tar.NewReader(zr)
 	var out []map[string][]byte
-	for len(rest) > 0 {
-		if len(rest) < 60 {
-			return nil, io.ErrUnexpectedEOF
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
 		}
-		hdr := rest[:60]
-		name := strings.TrimSuffix(strings.TrimSpace(string(hdr[0:16])), "/")
-		size, err := strconv.Atoi(strings.TrimSpace(string(hdr[48:58])))
 		if err != nil {
 			return nil, err
 		}
-		body := rest[60:]
-		if len(body) < size {
-			return nil, io.ErrUnexpectedEOF
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, map[string][]byte{name: body[:size]})
-		advance := size
-		if size%2 == 1 {
-			advance++
-		}
-		if advance > len(body) {
-			return nil, io.ErrUnexpectedEOF
-		}
-		rest = body[advance:]
+		out = append(out, map[string][]byte{strings.TrimPrefix(h.Name, "./"): body})
 	}
 	return out, nil
 }

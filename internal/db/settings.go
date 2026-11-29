@@ -157,6 +157,11 @@ type PerModelRateLimitOverride struct {
 	WindowMs int   `json:"windowMs,omitempty"`
 }
 
+// TotalRequestTimeoutSetting is the settings key for the end-to-end request
+// bound. It lives beside the parser that reads it, so the key is named once
+// instead of in a literal the parser and a caller could drift apart on.
+const TotalRequestTimeoutSetting = "totalRequestTimeoutMs"
+
 // SettingsData represents token saver, combo routing, and general settings stored in the settings table.
 type SettingsData struct {
 	RTKEnabled              bool            `json:"rtkEnabled"`
@@ -197,31 +202,55 @@ type SettingsData struct {
 	// with no dependency, "external" posts to HeadroomUrl. Empty means "builtin",
 	// so an existing settings row that never set the field gets the in-process
 	// engine rather than a proxy nobody installed.
-	HeadroomEngine          string `json:"headroomEngine,omitempty"`
-	HeadroomCodeAware       bool   `json:"headroomCodeAware"`
-	HeadroomKompress        bool   `json:"headroomKompress"`
-	HeadroomTimeoutMs       int    `json:"headroomTimeoutMs"`
-	ReaAllowEnabled         bool   `json:"reaAllowEnabled"`
-	SemanticCacheEnabled    bool   `json:"semanticCacheEnabled"`
-	SemanticCacheTTL        int    `json:"semanticCacheTTL,omitempty"`
-	SemanticCacheMaxEntries int    `json:"semanticCacheMaxEntries,omitempty"`
+	HeadroomEngine    string `json:"headroomEngine,omitempty"`
+	HeadroomCodeAware bool   `json:"headroomCodeAware"`
+	HeadroomKompress  bool   `json:"headroomKompress"`
+	HeadroomTimeoutMs int    `json:"headroomTimeoutMs"`
+	ReaAllowEnabled   bool   `json:"reaAllowEnabled"`
+	// ToolDedupEnabled folds a tool result that repeats an identical earlier
+	// one in the same conversation into a short reference. Off by default:
+	// it rewrites request content, so the operator turns it on.
+	ToolDedupEnabled bool `json:"toolDedupEnabled"`
+	// CompactEnabled folds tool outputs older than the protected head and tail
+	// of the conversation into head/tail stubs once the request exceeds the
+	// serving model's context budget. Off by default: like the other lossy
+	// savers, it rewrites request content, so the operator turns it on.
+	CompactEnabled bool `json:"compactEnabled"`
+	// PromptCacheEnabled arms the exact-match response cache on its own
+	// switch. It used to be reachable only through SemanticCacheEnabled, which
+	// made the safest cache layer hostage to the riskiest one; every reference
+	// router (OpenRouter, Cloudflare AI Gateway, LiteLLM) ships exact matching
+	// as its own setting. Off by default, like the semantic cache.
+	PromptCacheEnabled      bool `json:"promptCacheEnabled"`
+	SemanticCacheEnabled    bool `json:"semanticCacheEnabled"`
+	SemanticCacheTTL        int  `json:"semanticCacheTTL,omitempty"`
+	SemanticCacheMaxEntries int  `json:"semanticCacheMaxEntries,omitempty"`
 	// ClaudeCacheTTL picks the prompt-cache window for the head anchors 9router
 	// writes onto Claude requests: "5m" (default) or "1h". The two are billed
 	// differently — a cache write costs 1.25x at 5m and 2x at 1h — and which is
 	// cheaper depends on how long the operator's sessions pause between turns.
 	// Empty means "5m", so a row that never set it keeps the default.
-	ClaudeCacheTTL             string                          `json:"claudeCacheTtl,omitempty"`
-	AutoUpdate                 bool                            `json:"autoUpdate"`
-	FallbackStrategy           string                          `json:"fallbackStrategy,omitempty"`
-	StickyRoundRobinLimit      int                             `json:"stickyRoundRobinLimit,omitempty"`
-	ForceFallback              bool                            `json:"forceFallback,omitempty"`
-	ComboStrategy              string                          `json:"comboStrategy,omitempty"`
-	ComboStickyRoundRobinLimit int                             `json:"comboStickyRoundRobinLimit,omitempty"`
-	SeatAttemptBudgetMs        int                             `json:"seatAttemptBudgetMs,omitempty"`
-	ComboStrategies            map[string]ComboStrategy        `json:"comboStrategies,omitempty"`
-	ProviderStrategies         map[string]ProviderStrategy     `json:"providerStrategies,omitempty"`
-	CapacityAdapter            map[string]CapacityAdapterEntry `json:"capacityAdapter,omitempty"`
-	ProviderOverrides          map[string]ProviderOverrides    `json:"providerOverrides,omitempty"`
+	ClaudeCacheTTL             string `json:"claudeCacheTtl,omitempty"`
+	AutoUpdate                 bool   `json:"autoUpdate"`
+	FallbackStrategy           string `json:"fallbackStrategy,omitempty"`
+	StickyRoundRobinLimit      int    `json:"stickyRoundRobinLimit,omitempty"`
+	ForceFallback              bool   `json:"forceFallback,omitempty"`
+	ComboStrategy              string `json:"comboStrategy,omitempty"`
+	ComboStickyRoundRobinLimit int    `json:"comboStickyRoundRobinLimit,omitempty"`
+	SeatAttemptBudgetMs        int    `json:"seatAttemptBudgetMs,omitempty"`
+	// ComboMemberAttemptCap bounds the failed accounts one combo member may
+	// spend before the combo moves on. Off (0) by default: enabling it shortens
+	// a member's chance to find a healthy account, which is an operator's
+	// decision, not a default. See ComboMemberAttemptCapFor.
+	ComboMemberAttemptCap int `json:"comboMemberAttemptCap,omitempty"`
+	// TotalRequestTimeoutMs bounds one chat request end to end, headers plus
+	// body. Off (0) by default: it exists to reclaim a hung upstream, not to
+	// cut a slow one, and enabling it is the operator's call.
+	TotalRequestTimeoutMs int                             `json:"totalRequestTimeoutMs,omitempty"`
+	ComboStrategies       map[string]ComboStrategy        `json:"comboStrategies,omitempty"`
+	ProviderStrategies    map[string]ProviderStrategy     `json:"providerStrategies,omitempty"`
+	CapacityAdapter       map[string]CapacityAdapterEntry `json:"capacityAdapter,omitempty"`
+	ProviderOverrides     map[string]ProviderOverrides    `json:"providerOverrides,omitempty"`
 	// PerModelRateLimit caps requests per model on CUSTOM providers, so one hot
 	// model cannot drain a shared endpoint's quota. Nil means "not configured",
 	// which the resolver reads as the built-in default.
@@ -314,6 +343,8 @@ func DefaultSettings() *SettingsData {
 		SemanticCacheEnabled:    false,
 		SemanticCacheTTL:        1440,
 		SemanticCacheMaxEntries: 1000,
+		CompactEnabled:          false,
+		PromptCacheEnabled:      false,
 		AutoUpdate:              false,
 		CapacityAdapter: map[string]CapacityAdapterEntry{
 			"vision":     {Enabled: true, RoundRobin: false, Models: []string{}},
